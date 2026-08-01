@@ -108,8 +108,18 @@ In the AlphaClaw UI (Providers tab):
 - **Perplexity API Key.** Optional, for web search.
 - **Voyage API Key.** Optional, alternative to OpenAI for embeddings.
 - **ZeroEntropy API Key.** Recommended. GBrain ships with ZeroEntropy as the default embedder + reranker because it's about 2× faster than OpenAI and about 2.6× cheaper.
+- **Azure OpenAI.** If your models have to stay inside an Azure tenancy, use the `azure-openai-v1` provider. Set `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` (or `AZURE_OPENAI_USE_ENTRA=1` for keyless), then pick it at init with `--embedding-model azure-openai-v1:text-embedding-3-large --embedding-dimensions 3072`. It covers embeddings, query expansion and chat from one set of env vars — name your Azure deployments after the model ids and the deployment name becomes the model name. See [embedding-providers.md](../integrations/embedding-providers.md#azure-openai-v1-route).
 
 You can use the same keys across multiple agents.
+
+Claude can come through Azure too, if you'd rather have one bill. Microsoft Foundry serves the normal Anthropic Messages API, so it's env-only — no provider to pick:
+
+```bash
+export ANTHROPIC_BASE_URL="https://<resource>.services.ai.azure.com/anthropic"
+export ANTHROPIC_API_KEY="<foundry project key>"
+```
+
+Pick the "Hosted on Anthropic" version of the model when you deploy it. The "Hosted on Azure" one returns `400 Bad Request` for structured outputs, server-side tools and a few other things GBrain may reach for.
 
 ---
 
@@ -136,6 +146,8 @@ GBrain populates the brain repo with its default directory structure, skill file
 ## Step 7: Set up Supabase (embeddings and search)
 
 GBrain uses Supabase for vector embeddings and full-text search at scale. There are three setup gotchas I hit the hard way. Walk through them in this order.
+
+Supabase is one option, not a requirement. If you're running the whole stack on your own machine rather than on Render, skip to [7e](#7e-running-postgres-yourself-instead) and run Postgres locally instead. Everything after Step 7 is the same either way.
 
 ### 7a. Create the project and turn on pgvector
 
@@ -191,6 +203,28 @@ gbrain doctor
 
 Green checks on schema, connectivity, pgvector extension, embedding provider. If any of those are yellow, the message will tell you which gotcha you hit (and which of 7a / 7b / 7c to revisit).
 
+### 7e. Running Postgres yourself instead
+
+If the agent runs on your own machine, you don't need Supabase at all. The repo ships `compose.local.yml`: one Postgres 17 with pgvector, on port 5432, with its own named volume.
+
+```bash
+podman machine start
+podman compose -f compose.local.yml up -d
+export DATABASE_URL="postgresql://gbrain:gbrain@localhost:5432/gbrain"
+gbrain init --url "$DATABASE_URL"
+```
+
+`podman compose` hands the file to whatever compose binary it finds. The file header carries the equivalent single `podman run` for when you don't have one. Docker works too, with `docker compose` in place of `podman compose`.
+
+Notes:
+
+- It's on port 5432 and its own volume on purpose. `docker-compose.test.yml` and `docker-compose.ci.yml` sit on 5434-5437 and the test fixtures wipe them with `TRUNCATE CASCADE`. Don't point a real brain at those.
+- pg17 matches PGLite's 17.5, so both engines parse the same SQL, and the image ships pgvector 0.8 so `halfvec` columns work.
+- Skip `GBRAIN_DIRECT_DATABASE_URL`. That override exists for the Supabase pooler split in 7c; a plain Postgres has nothing to split.
+- PGLite (the zero-config embedded default) is the other local option, but it allows one connection at a time. If you want `gbrain serve`, the jobs worker and the CLI running together, you want this Postgres.
+
+`gbrain doctor` verifies the same things it does for Supabase.
+
 ### Operating note
 
 Supabase is usually the scaling bottleneck, not CPU or LLM calls. If you're doing heavy ingestion (emails, calendar, Slack streaming in), upgrade from small to large DB instance early. Don't wait for the small instance to choke; the symptoms (silent failed inserts, sync timeouts, embedding backfill stalls) all look like different bugs but are the same bug.
@@ -235,7 +269,7 @@ Brains share through git. My main agent can populate another agent's brain by pu
 | Component | Monthly cost |
 |-----------|-------------|
 | Render Pro (minimum viable) | about $85 |
-| Supabase (small) | free to $25 |
+| Supabase (small) | free to $25 (or $0 if you run Postgres yourself, see 7e) |
 | OpenAI API (embeddings) | $5 to $20 (much less if you use ZeroEntropy as the default) |
 | Anthropic API (Claude) | $50 to $500 (usage dependent) |
 | **Total minimum** | **about $100 to $150 a month** |
