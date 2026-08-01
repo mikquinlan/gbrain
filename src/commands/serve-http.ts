@@ -198,6 +198,97 @@ export function resolveOAuthTokenRateLimit(env: NodeJS.ProcessEnv = process.env)
   };
 }
 
+/**
+ * The three URLs the OAuth protected-resource surface needs, all derived
+ * from the issuer so they cannot disagree.
+ *
+ * gbrain's protected resource is `/mcp`, not the server root. Left
+ * undeclared, the MCP SDK falls back to treating the authorization server
+ * as its own resource — it advertises `resource: <issuer origin>` and
+ * mounts the metadata at the bare `/.well-known/oauth-protected-resource`.
+ * Clients honoring RFC 8707 resource indicators would then request tokens
+ * bound to the wrong resource.
+ *
+ * Declaring it moves the document to RFC 9728 §3.1's path-suffixed
+ * location, `/.well-known/oauth-protected-resource/mcp`. That is why the
+ * 401 `WWW-Authenticate: resource_metadata=` value is computed here from
+ * the same input rather than written out by hand: hand-building it would
+ * have kept advertising the bare path the SDK no longer serves, turning
+ * discovery into a 404 — the exact failure the header exists to prevent.
+ *
+ * `legacyResourceMetadataPath` is the bare path, kept as an alias for
+ * clients (and runbooks) that cached it from an earlier release.
+ */
+export function resolveProtectedResourceUrls(issuerUrl: URL): {
+  resourceServerUrl: URL;
+  resourceMetadataPath: string;
+  resourceMetadataUrl: string;
+  legacyResourceMetadataPath: string;
+} {
+  const resourceServerUrl = new URL('/mcp', issuerUrl);
+  const resourceMetadataPath = `/.well-known/oauth-protected-resource${resourceServerUrl.pathname}`;
+  return {
+    resourceServerUrl,
+    resourceMetadataPath,
+    resourceMetadataUrl: `${issuerUrl.toString().replace(/\/$/, '')}${resourceMetadataPath}`,
+    legacyResourceMetadataPath: '/.well-known/oauth-protected-resource',
+  };
+}
+
+/**
+ * Whether to disable the entire `/admin` tree (`GBRAIN_DISABLE_ADMIN`).
+ *
+ * Opt-IN, defaulting to enabled, because the admin plane is how a laptop
+ * install is normally driven and silently removing it on upgrade would be a
+ * breaking change. Network-exposed deployments set it; see the guard's
+ * comment at the mount site for why "disable" beats "firewall".
+ *
+ * Accepts the same spellings as the other boolean env switches here: `1` and
+ * `true` enable the kill switch, anything else (including unset) leaves the
+ * admin plane mounted. Deliberately NOT "any non-empty value is truthy" —
+ * `GBRAIN_DISABLE_ADMIN=0` must mean what it says.
+ */
+export function resolveAdminDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env.GBRAIN_DISABLE_ADMIN;
+  return v === '1' || v === 'true';
+}
+
+export type McpRateLimitConfig = {
+  /** Shared window for both buckets, in ms. */
+  windowMs: number;
+  /** Pre-auth, keyed on client IP. Bounds unauthenticated DB load. */
+  ipMax: number;
+  /** Post-auth, keyed on the resolved OAuth client id. */
+  tokenMax: number;
+};
+
+/**
+ * Rate-limit config for `POST /mcp`.
+ *
+ * SECURITY.md has documented these two buckets and their env vars for
+ * several releases, but they only ever existed in the superseded
+ * `src/mcp/http-transport.ts`. The Express server that actually serves
+ * `/mcp` had NO limiter on it — /token, /admin/auth and /ingest each had
+ * one, and the busiest authenticated surface had none. The defaults here
+ * are the ones SECURITY.md already promises, so the doc becomes true rather
+ * than changing.
+ *
+ * Two buckets rather than one because they fail differently. The IP bucket
+ * is what stops an unauthenticated flood from reaching the token lookup at
+ * all — but for any tunnelled deployment (ngrok, Cloudflare Tunnel,
+ * Container Apps ingress) every client shares one egress IP, so it degrades
+ * into a global cap. The token bucket is the load-bearing per-client limit
+ * there, which is why it must key on the resolved client id and therefore
+ * run after auth.
+ */
+export function resolveMcpRateLimit(env: NodeJS.ProcessEnv = process.env): McpRateLimitConfig {
+  return {
+    windowMs: parsePositiveIntEnv(env.GBRAIN_HTTP_RATE_LIMIT_WINDOW_MS, 60 * 1000),
+    ipMax: parsePositiveIntEnv(env.GBRAIN_HTTP_RATE_LIMIT_IP, 30),
+    tokenMax: parsePositiveIntEnv(env.GBRAIN_HTTP_RATE_LIMIT_TOKEN, 60),
+  };
+}
+
 export type ProbeHealthResult =
   | { ok: true; status: 200; body: { status: 'ok'; version: string; engine: string; [k: string]: unknown } }
   | { ok: false; status: 503; body: { error: 'service_unavailable'; error_description: string } };
@@ -374,6 +465,90 @@ export function parseCorsAllowlistOAuth(): Set<string> | null {
  * cors package translates to "no CORS headers needed" — they're not
  * cross-origin so they don't trigger the gate.
  */
+/**
+ * DNS-rebinding / Origin-validation options for the MCP transport.
+ *
+ * The MCP Streamable HTTP spec requires the server to validate the `Origin`
+ * header and reject mismatches. The SDK ships the middleware but defaults it
+ * OFF for backwards compatibility, so it does nothing unless passed — which
+ * is what this resolves.
+ *
+ * The attack it closes is DNS rebinding: a page the operator visits resolves
+ * its own hostname to 127.0.0.1, then speaks to a loopback-bound MCP server
+ * from inside the browser's same-origin bubble. Because the request really
+ * does originate from the operator's machine, network placement is no
+ * defense — the `Host`/`Origin` headers are. That threat is sharpest for the
+ * default localhost bind, so host validation is derived even when no public
+ * URL is configured, not only for internet-facing deployments.
+ *
+ * Precision matters: the SDK does an exact string match on the `Host` header.
+ * A missing entry is a 421 on every request, so we emit both the bare host
+ * and the `host:port` form (browsers omit the port only for 80/443) and
+ * always leave an escape hatch.
+ *
+ * Resolution:
+ *   - `GBRAIN_HTTP_DNS_REBINDING_PROTECTION=0` → disabled outright. The
+ *     escape hatch for a proxy that rewrites Host to something unguessable.
+ *   - `GBRAIN_HTTP_ALLOWED_HOSTS` (comma list) overrides the derived hosts.
+ *   - Otherwise hosts derive from the public URL (when set) plus the
+ *     loopback forms for the bound port.
+ *   - Origins come from `GBRAIN_HTTP_ALLOWED_ORIGINS`, else fall back to the
+ *     existing CORS allowlist so operators maintain ONE list. An empty
+ *     origin list means the SDK skips origin checking — deliberate, because
+ *     non-browser clients (Claude Code, Copilot CLI) send no Origin at all
+ *     and the host check already covers them.
+ */
+export function resolveDnsRebindingOptions(opts: {
+  publicUrl?: string;
+  port: number;
+  corsAllowlist?: Set<string> | null;
+  env?: Record<string, string | undefined>;
+}): { enableDnsRebindingProtection: boolean; allowedHosts?: string[]; allowedOrigins?: string[] } {
+  const env = opts.env ?? process.env;
+
+  if (env.GBRAIN_HTTP_DNS_REBINDING_PROTECTION === '0' || env.GBRAIN_HTTP_DNS_REBINDING_PROTECTION === 'false') {
+    return { enableDnsRebindingProtection: false };
+  }
+
+  const splitList = (v: string | undefined): string[] =>
+    (v ?? '').split(',').map(s => s.trim()).filter(Boolean);
+
+  const explicitHosts = splitList(env.GBRAIN_HTTP_ALLOWED_HOSTS);
+  const hosts = new Set<string>(explicitHosts);
+
+  if (explicitHosts.length === 0) {
+    if (opts.publicUrl) {
+      try {
+        const u = new URL(opts.publicUrl);
+        // `u.host` carries the port only when non-default, which is exactly
+        // the Host header's own rule — but a proxy may still forward the
+        // explicit form, so accept both.
+        hosts.add(u.host);
+        hosts.add(u.hostname);
+        if (u.port) hosts.add(`${u.hostname}:${u.port}`);
+      } catch {
+        // Malformed public URL: fall through to the loopback defaults rather
+        // than locking the operator out of their own server.
+      }
+    }
+    for (const h of ['localhost', '127.0.0.1', '[::1]']) {
+      hosts.add(`${h}:${opts.port}`);
+      hosts.add(h);
+    }
+  }
+
+  const explicitOrigins = splitList(env.GBRAIN_HTTP_ALLOWED_ORIGINS);
+  const origins = explicitOrigins.length > 0
+    ? explicitOrigins
+    : [...(opts.corsAllowlist ?? [])];
+
+  return {
+    enableDnsRebindingProtection: true,
+    allowedHosts: [...hosts],
+    ...(origins.length > 0 ? { allowedOrigins: origins } : {}),
+  };
+}
+
 export function resolveCorsOrigin(allowlist: Set<string> | null): cors.CorsOptions['origin'] {
   if (allowlist === null) return false;
   return (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
@@ -763,6 +938,21 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     methods: ['GET', 'POST', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
   };
+
+  // DNS-rebinding / Origin validation for the MCP transport. Resolved once
+  // here (all inputs are process-lifetime constants) and spread into every
+  // per-request StreamableHTTPServerTransport. Reuses the CORS allowlist as
+  // the origin source so operators keep one list, not two.
+  const dnsRebindingOptions = resolveDnsRebindingOptions({
+    publicUrl,
+    port,
+    corsAllowlist: corsAllowlistOAuth,
+  });
+  if (!dnsRebindingOptions.enableDnsRebindingProtection) {
+    console.error(
+      '[serve-http] WARNING: DNS-rebinding protection is DISABLED (GBRAIN_HTTP_DNS_REBINDING_PROTECTION=0). The MCP endpoint will not validate the Host or Origin header.',
+    );
+  }
   app.use('/mcp', cors(corsOAuthOptions));
   app.use('/token', cors(corsOAuthOptions));
   app.use('/authorize', cors(corsOAuthOptions));
@@ -998,7 +1188,24 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
   // parameter, so MCP clients couldn't begin the OAuth flow from a fresh
   // 401 — they would silently fail to connect with a generic "couldn't
   // reach the MCP server" error.
-  const resourceMetadataUrl = `${issuerUrl.toString().replace(/\/$/, '')}/.well-known/oauth-protected-resource`;
+  //
+  // The protected resource here is `/mcp`, not the server root. Left
+  // unset, the SDK falls back to treating the authorization server as its
+  // own resource: it advertises `resource: <issuer origin>` and mounts the
+  // metadata at the bare `/.well-known/oauth-protected-resource`. Clients
+  // that honor RFC 8707 resource indicators would then request tokens
+  // bound to the wrong resource.
+  //
+  // Declaring it moves the document to the RFC 9728 §3.1 path-suffixed
+  // location — `/.well-known/oauth-protected-resource/mcp` — so
+  // resourceMetadataUrl is derived from the same value rather than
+  // hand-built, or the 401 header would advertise a URL that 404s. The old
+  // root path stays served as an alias below for clients that cached it.
+  const {
+    resourceServerUrl,
+    resourceMetadataUrl,
+    legacyResourceMetadataPath,
+  } = resolveProtectedResourceUrls(issuerUrl);
 
   // F9: cookie `secure` flag honors both the request's TLS state (req.secure
   // is set when express trust-proxy lands an X-Forwarded-Proto: https) AND
@@ -1023,6 +1230,9 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     // ['read','write','admin'] list left those new scopes invisible.
     scopesSupported: [...ALLOWED_SCOPES_LIST],
     resourceName: 'GBrain MCP Server',
+    // See resourceServerUrl above: without this the SDK advertises the
+    // issuer origin as the protected resource instead of /mcp.
+    resourceServerUrl,
   };
 
   // F12: DCR disable lives on the provider's constructor option above. The
@@ -1058,6 +1268,24 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     next();
   });
 
+  // Back-compat alias. Moving the protected-resource metadata to its RFC
+  // 9728 path-suffixed location would otherwise 404 any client that cached
+  // the bare path from an earlier release — including gbrain's own runbook
+  // curl. Serves the identical document; registered BEFORE authRouter so
+  // it wins the bare path while the SDK owns the suffixed one.
+  //
+  // `resource` intentionally names /mcp in both copies: the alias is a
+  // second location for one document, not a claim that the server root is
+  // a second protected resource.
+  app.get(legacyResourceMetadataPath, (_req: Request, res: Response) => {
+    res.json({
+      resource: resourceServerUrl.href,
+      authorization_servers: [issuerUrl.href],
+      scopes_supported: [...ALLOWED_SCOPES_LIST],
+      resource_name: 'GBrain MCP Server',
+    });
+  });
+
   app.use(authRouter);
 
   // ---------------------------------------------------------------------------
@@ -1068,6 +1296,38 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     const result = await probeLiveness(sql, config.engine || 'pglite', VERSION);
     res.status(result.status).json(result.body);
   });
+
+  // ---------------------------------------------------------------------------
+  // Admin plane kill switch (GBRAIN_DISABLE_ADMIN=1)
+  //
+  // The whole /admin tree — login, magic-link issuance, redemption, every
+  // /admin/api/* route and the SPA — mounts on the SAME Express app and the
+  // SAME port as /mcp. There is no way to firewall one without the other:
+  // Container Apps IP restrictions (and most reverse proxies) apply
+  // per-app, not per-path, so allowlisting /admin also allowlists /mcp,
+  // which breaks a roaming laptop. And /admin/login carries no rate limiter
+  // of its own; only /admin/auth/:token does.
+  //
+  // For a single-user deployment the admin web plane earns nothing: the
+  // same operations are available over the CLI inside the container
+  // (`az containerapp exec` on Azure, `docker exec` elsewhere). So the
+  // correct posture there is for the surface not to exist on the internet
+  // at all, rather than to exist behind a password.
+  //
+  // Implemented as a terminating guard registered ahead of every /admin
+  // route rather than as a conditional around ~700 lines of interleaved
+  // registration. Same externally observable result — 404, identical to a
+  // route that was never mounted, revealing nothing about whether an admin
+  // plane exists — with no risk of a future /admin route being added below
+  // the guard and silently escaping it.
+  // ---------------------------------------------------------------------------
+  const adminDisabled = resolveAdminDisabled();
+  if (adminDisabled) {
+    console.error('[serve-http] admin plane DISABLED (GBRAIN_DISABLE_ADMIN). /admin/* returns 404; administer via the CLI inside the container.');
+    app.use('/admin', (_req: Request, res: Response) => {
+      res.status(404).json({ error: 'not_found' });
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // Admin authentication (cookie-based)
@@ -1801,7 +2061,43 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     res.status(405).json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed' }, id: null });
   });
 
-  app.post('/mcp', requireBearerAuth({ verifier: oauthProvider, resourceMetadataUrl }), async (req: Request, res: Response) => {
+  // Rate limits for POST /mcp. Two buckets, deliberately on opposite sides
+  // of the auth middleware:
+  //
+  //   mcpIpRateLimiter    — pre-auth, keyed on IP. Stops an unauthenticated
+  //                         flood before it reaches the token lookup.
+  //   mcpTokenRateLimiter — post-auth, keyed on the resolved client id.
+  //
+  // The IP bucket collapses to a single global cap behind any tunnel or
+  // managed ingress (ngrok, Cloudflare Tunnel, Container Apps envoy), where
+  // every client shares one egress address — so the token bucket is the
+  // load-bearing per-client limit on exactly the deployments that face the
+  // internet. Defaults and env vars match what SECURITY.md already
+  // documents; they had only ever been implemented in the superseded
+  // src/mcp/http-transport.ts, leaving this route unlimited.
+  const mcpRateLimit = resolveMcpRateLimit();
+  const mcpIpRateLimiter = rateLimit({
+    windowMs: mcpRateLimit.windowMs,
+    limit: mcpRateLimit.ipMax,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { jsonrpc: '2.0', error: { code: -32000, message: 'rate_limit_exceeded' }, id: null },
+  });
+  const mcpTokenRateLimiter = rateLimit({
+    windowMs: mcpRateLimit.windowMs,
+    limit: mcpRateLimit.tokenMax,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    // Keyed on the authenticated client, NOT the IP — that is the whole
+    // point of running this bucket after requireBearerAuth. Falls back to
+    // the IP only if auth somehow left no client id, so a missing id can
+    // never mean "unlimited".
+    keyGenerator: (req: Request) =>
+      (req as Request & { auth?: AuthInfo }).auth?.clientId ?? `ip:${req.ip}`,
+    message: { jsonrpc: '2.0', error: { code: -32000, message: 'rate_limit_exceeded' }, id: null },
+  });
+
+  app.post('/mcp', mcpIpRateLimiter, requireBearerAuth({ verifier: oauthProvider, resourceMetadataUrl }), mcpTokenRateLimiter, async (req: Request, res: Response) => {
     const startTime = Date.now();
     const authInfo = (req as any).auth as AuthInfo;
 
@@ -2073,7 +2369,14 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
     // !res.headersSent we emit a minimal JSON 500 so the client at least
     // gets parseable JSON back.
     try {
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined as any });
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined as any,
+        // MCP spec mandates Origin validation; the SDK ships the middleware
+        // but defaults it off, so it only runs because it's passed here.
+        // Resolved once at startup (see dnsRebindingOptions) rather than
+        // per-request — the inputs are all process-lifetime constants.
+        ...dnsRebindingOptions,
+      });
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
     } catch (e) {
@@ -2478,6 +2781,13 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
             idempotency_key: `webhook:sync:${source.id}:${Math.floor(Date.now() / 30_000)}`,
             maxWaiting: 1,
           },
+          // 'sync' is a PROTECTED job name because its handler takes a
+          // caller-supplied `repoPath`. This submitter is safe to trust
+          // precisely because it supplies NO path: the payload is
+          // HMAC-verified against the per-source webhook secret, and the
+          // handler resolves the repo path server-side from the source row.
+          // Do not add a payload-derived repoPath here.
+          { allowProtectedSubmit: true },
         );
         res.status(202).json({ job_id: job.id, source_id: source.id });
       } catch (err) {
@@ -2507,11 +2817,13 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
 ║  Skills:    ${skillStatus.bannerValue.padEnd(40)}║
 ║  Token TTL: ${(tokenTtl + 's').padEnd(40)}║
 ╠══════════════════════════════════════════════════════╣
-║  Admin:     http://localhost:${port}/admin${' '.repeat(Math.max(0, 19 - String(port).length))}║
+║  Admin:     ${(adminDisabled ? 'disabled (GBRAIN_DISABLE_ADMIN)' : `http://localhost:${port}/admin`).padEnd(40)}║
 ║  MCP:       http://localhost:${port}/mcp${' '.repeat(Math.max(0, 21 - String(port).length))}║
 ║  Health:    http://localhost:${port}/health${' '.repeat(Math.max(0, 18 - String(port).length))}║
 ╠══════════════════════════════════════════════════════╣
-${bootstrapFromEnv
+${adminDisabled
+  ? '║  Admin Token: n/a (admin plane disabled)             ║\n╚══════════════════════════════════════════════════════╝'
+  : bootstrapFromEnv
   ? '║  Admin Token: from $GBRAIN_ADMIN_BOOTSTRAP_TOKEN     ║\n╚══════════════════════════════════════════════════════╝'
   : suppressBootstrapPrint
     ? '║  Admin Token: hidden (non-TTY log-leak guard)        ║\n║  set $GBRAIN_ADMIN_BOOTSTRAP_TOKEN, or pass          ║\n║  --print-admin-token on a trusted terminal.          ║\n╚══════════════════════════════════════════════════════╝'
